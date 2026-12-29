@@ -5,20 +5,15 @@ const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 const cors = require('cors');
 const multer = require('multer');
-const path = require('path');
-const fs = require('fs');
-
+const { issue, authenticate, privatePath } = require('./sessions');
 const cloudinary = require('cloudinary').v2;
-const { CloudinaryStorage } = require('multer-storage-cloudinary');
+
 
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
   api_key: process.env.CLOUDINARY_API_KEY,
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
-
-const dns = require('dns');
-dns.setServers(['8.8.8.8', '1.1.1.1']);
 
 const User = require('./models/User');
 const Post = require('./models/Post');
@@ -30,50 +25,52 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 
 app.use(cors());
-app.use(express.json());
-
-// =======================
-// UPLOAD FOLDERS
-// =======================
-
-const uploadsRoot = path.join(__dirname, 'uploads');
-const profileUploadsDir = path.join(uploadsRoot, 'profiles');
-const postUploadsDir = path.join(uploadsRoot, 'posts');
-const storyUploadsDir = path.join(uploadsRoot, 'stories');
-
-[uploadsRoot, profileUploadsDir, postUploadsDir, storyUploadsDir].forEach((dir) => {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+app.disable('x-powered-by');
+app.use(express.json({ limit: '64kb' }));
+app.use((req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  if (req.body && Object.values(req.body).some(value => typeof value !== 'string')) {
+    return res.status(400).json({ error: 'Expected text fields.' });
   }
+  next();
 });
 
-app.use('/uploads', express.static(uploadsRoot));
+// =======================
+// Media uploads
+// =======================
 
-mongoose
-  .connect(process.env.MONGO_URI)
-  .then(() => console.log('🔌 Connected to MongoDB Atlas Successfully!'))
-  .catch((err) => console.error('❌ Database connection error:', err));
 
 const isValidObjectId = (id) => mongoose.Types.ObjectId.isValid(id);
 
-const storage = new CloudinaryStorage({
-  cloudinary,
-  params: async (req, file) => {
-    let folder = 'instagram_clone/posts';
-
-    if (file.fieldname === 'profileImage') {
-      folder = 'instagram_clone/profiles';
-    } else if (file.fieldname === 'storyMedia') {
-      folder = 'instagram_clone/stories';
+const storage = {
+  _handleFile(req, file, done) {
+    const folder = { profileImage: 'profiles', storyMedia: 'stories', media: 'posts' }[file.fieldname];
+    const type = file.mimetype.startsWith('video/') ? 'video' : 'image';
+    let finished = false;
+    function finish(err, value) {
+      if (finished) return;
+      finished = true;
+      done(err, value);
     }
-
-    return {
-      folder,
-      resource_type: 'auto',
-      public_id: `${Date.now()}-${Math.round(Math.random() * 1e9)}`,
-    };
+    const stream = cloudinary.uploader.upload_stream({
+      folder: 'instagram_clone/' + folder,
+      resource_type: type,
+      allowed_formats: type === 'image' ? ['jpg', 'png', 'webp'] : ['mp4', 'mov', 'webm'],
+    }, (err, result) => {
+      if (err || !result?.secure_url) return finish(new Error('Upload failed.'));
+      finish(null, { path: result.secure_url, publicId: result.public_id, resourceType: type });
+    });
+    stream.once('error', () => finish(new Error('Upload failed.')));
+    file.stream.once('limit', () => {
+      stream.destroy();
+      finish(new Error('Upload exceeds size limit.'));
+    });
+    file.stream.pipe(stream);
   },
-});
+  _removeFile(req, file, done) {
+    cloudinary.uploader.destroy(file.publicId, { resource_type: file.resourceType }, done);
+  },
+};
 
 const fileFilter = (req, file, cb) => {
   const allowedImageTypes = [
@@ -101,7 +98,8 @@ const upload = multer({
   storage,
   fileFilter,
   limits: {
-    fileSize: 100 * 1024 * 1024,
+    files: 1, fields: 8, fieldSize: 16384,
+    fileSize: 25 * 1024 * 1024,
   },
 });
 
@@ -109,48 +107,48 @@ async function getPopulatedUser(userId) {
   if (!isValidObjectId(userId)) return null;
 
   return User.findById(userId)
-    .select('-password')
-    .populate('followers', 'username email bio profileImageUrl followers following')
-    .populate('following', 'username email bio profileImageUrl followers following');
+    .select('-password -email')
+    .populate('followers', 'username bio profileImageUrl followers following')
+    .populate('following', 'username bio profileImageUrl followers following');
 }
 
 async function getPopulatedPost(postId) {
   if (!isValidObjectId(postId)) return null;
 
   return Post.findById(postId)
-    .populate('user', 'username email bio profileImageUrl')
-    .populate('likes', 'username email bio profileImageUrl')
-    .populate('comments.user', 'username email bio profileImageUrl');
+    .populate('user', 'username bio profileImageUrl')
+    .populate('likes', 'username bio profileImageUrl')
+    .populate('comments.user', 'username bio profileImageUrl');
 }
 
 async function getPopulatedStory(storyId) {
   if (!isValidObjectId(storyId)) return null;
 
   return Story.findById(storyId)
-    .populate('user', 'username email bio profileImageUrl')
-    .populate('viewers.user', 'username email bio profileImageUrl');
+    .populate('user', 'username bio profileImageUrl')
+    .populate('viewers.user', 'username bio profileImageUrl');
 }
 
 async function getPopulatedMessage(messageId) {
   if (!isValidObjectId(messageId)) return null;
 
   return Message.findById(messageId)
-    .populate('sender', 'username email profileImageUrl')
-    .populate('receiver', 'username email profileImageUrl')
+    .populate('sender', 'username profileImageUrl')
+    .populate('receiver', 'username profileImageUrl')
     .populate({
       path: 'sharedPost',
       populate: [
         {
           path: 'user',
-          select: 'username email bio profileImageUrl',
+          select: 'username bio profileImageUrl',
         },
         {
           path: 'likes',
-          select: 'username email bio profileImageUrl',
+          select: 'username bio profileImageUrl',
         },
         {
           path: 'comments.user',
-          select: 'username email bio profileImageUrl',
+          select: 'username bio profileImageUrl',
         },
       ],
     });
@@ -175,7 +173,7 @@ async function findOrCreateChat(currentUserId, targetUserId) {
       $all: [currentUserId, targetUserId],
       $size: 2,
     },
-  }).populate('participants', 'username email bio profileImageUrl followers following');
+  }).populate('participants', 'username bio profileImageUrl followers following');
 
   if (!chat) {
     chat = await Chat.create({
@@ -186,7 +184,7 @@ async function findOrCreateChat(currentUserId, targetUserId) {
 
     chat = await Chat.findById(chat._id).populate(
       'participants',
-      'username email bio profileImageUrl followers following'
+      'username bio profileImageUrl followers following'
     );
   }
 
@@ -232,14 +230,16 @@ app.post('/api/users/register', async (req, res) => {
     const user = await getPopulatedUser(newUser._id);
 
     res.status(201).json({
+      token: issue(user._id),
       message: 'Account created successfully!',
       user: {
         ...user.toObject(),
+        email: newUser.email,
         id: user._id,
       },
     });
   } catch (error) {
-    console.error('Register error:', error);
+    console.error('Register error:');
     res.status(500).json({ error: 'Server error during registration.' });
   }
 });
@@ -249,6 +249,7 @@ app.post('/api/users/login', async (req, res) => {
   try {
     const { email, password } = req.body;
 
+    if (!email || !password) return res.status(400).json({ error: 'Missing login details.' });
     const existingUser = await User.findOne({
       email: email.toLowerCase(),
     });
@@ -266,14 +267,16 @@ app.post('/api/users/login', async (req, res) => {
     const user = await getPopulatedUser(existingUser._id);
 
     res.status(200).json({
+      token: issue(user._id),
       message: 'Login successful!',
       user: {
         ...user.toObject(),
+        email: existingUser.email,
         id: user._id,
       },
     });
   } catch (error) {
-    console.error('Login error:', error);
+    console.error('Login error:');
     res.status(500).json({ error: 'Server error during login.' });
   }
 });
@@ -283,10 +286,16 @@ app.post('/api/users/login', async (req, res) => {
 // =======================
 
 // SEARCH USERS
+app.use('/api', authenticate);
+app.post('/api/users/logout', (req, res) => {
+  req.revoke();
+  res.sendStatus(204);
+});
+
 app.get('/api/users/search', async (req, res) => {
   try {
     const query = (req.query.query || '').trim();
-    const currentUserId = req.query.currentUserId;
+    const currentUserId = req.actor;
 
     if (!query) return res.json([]);
 
@@ -302,13 +311,13 @@ app.get('/api/users/search', async (req, res) => {
     }
 
     const users = await User.find(filter)
-      .select('-password')
-      .populate('followers', 'username email bio profileImageUrl followers following')
-      .populate('following', 'username email bio profileImageUrl followers following');
+      .select('-password -email')
+      .populate('followers', 'username bio profileImageUrl followers following')
+      .populate('following', 'username bio profileImageUrl followers following');
 
     res.json(users);
   } catch (error) {
-    console.error('Search error:', error);
+    console.error('Search error:');
     res.status(500).json({ error: 'Server error during search.' });
   }
 });
@@ -333,7 +342,7 @@ app.get('/api/users/:id', async (req, res) => {
       id: user._id,
     });
   } catch (error) {
-    console.error('Get user error:', error);
+    console.error('Get user error:');
     res.status(500).json({ error: 'Server error while fetching user.' });
   }
 });
@@ -341,7 +350,8 @@ app.get('/api/users/:id', async (req, res) => {
 // UPDATE PROFILE WITH OPTIONAL PROFILE IMAGE
 app.put('/api/users/update-profile', upload.single('profileImage'), async (req, res) => {
   try {
-    const { userId, username, bio } = req.body;
+    const userId = req.actor;
+    const { username, bio } = req.body;
 
     if (!isValidObjectId(userId)) {
       return res.status(400).json({
@@ -363,9 +373,9 @@ app.put('/api/users/update-profile', upload.single('profileImage'), async (req, 
       new: true,
       runValidators: true,
     })
-      .select('-password')
-      .populate('followers', 'username email bio profileImageUrl followers following')
-      .populate('following', 'username email bio profileImageUrl followers following');
+      .select('-password -email')
+      .populate('followers', 'username bio profileImageUrl followers following')
+      .populate('following', 'username bio profileImageUrl followers following');
 
     if (!updatedUser) {
       return res.status(404).json({
@@ -382,10 +392,10 @@ app.put('/api/users/update-profile', upload.single('profileImage'), async (req, 
       },
     });
   } catch (error) {
-    console.error('Update profile error:', error);
+    console.error('Update profile error:');
     res.status(500).json({
       success: false,
-      error: error.message || 'Profile modification error.',
+      error: 'Profile modification error.',
     });
   }
 });
@@ -393,7 +403,8 @@ app.put('/api/users/update-profile', upload.single('profileImage'), async (req, 
 // FOLLOW / UNFOLLOW
 app.post('/api/users/follow', async (req, res) => {
   try {
-    const { currentUserId, targetUserId } = req.body;
+    const currentUserId = req.actor;
+    const { targetUserId } = req.body;
 
     if (!isValidObjectId(currentUserId) || !isValidObjectId(targetUserId)) {
       return res.status(400).json({
@@ -450,7 +461,7 @@ app.post('/api/users/follow', async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Follow error:', error);
+    console.error('Follow error:');
     res.status(500).json({
       success: false,
       error: 'Follow action failed.',
@@ -465,7 +476,8 @@ app.post('/api/users/follow', async (req, res) => {
 // UPLOAD POST IMAGE OR VIDEO
 app.post('/api/posts/upload', upload.single('media'), async (req, res) => {
   try {
-    const { userId, caption, mediaType } = req.body;
+    const userId = req.actor;
+    const { caption, mediaType } = req.body;
 
     if (!isValidObjectId(userId)) {
       return res.status(400).json({
@@ -520,10 +532,10 @@ app.post('/api/posts/upload', upload.single('media'), async (req, res) => {
       post: populatedPost,
     });
   } catch (error) {
-    console.error('Upload post error:', error);
+    console.error('Upload post error:');
     res.status(500).json({
       success: false,
-      error: error.message || 'Post upload failed.',
+      error: 'Post upload failed.',
     });
   }
 });
@@ -533,13 +545,13 @@ app.get('/api/posts/feed', async (req, res) => {
   try {
     const posts = await Post.find({})
       .sort({ createdAt: -1 })
-      .populate('user', 'username email bio profileImageUrl')
-      .populate('likes', 'username email bio profileImageUrl')
-      .populate('comments.user', 'username email bio profileImageUrl');
+      .populate('user', 'username bio profileImageUrl')
+      .populate('likes', 'username bio profileImageUrl')
+      .populate('comments.user', 'username bio profileImageUrl');
 
     res.json(posts);
   } catch (error) {
-    console.error('Feed error:', error);
+    console.error('Feed error:');
     res.json([]);
   }
 });
@@ -549,13 +561,13 @@ app.get('/api/posts/reels', async (req, res) => {
   try {
     const reels = await Post.find({ mediaType: 'video' })
       .sort({ createdAt: -1 })
-      .populate('user', 'username email bio profileImageUrl')
-      .populate('likes', 'username email bio profileImageUrl')
-      .populate('comments.user', 'username email bio profileImageUrl');
+      .populate('user', 'username bio profileImageUrl')
+      .populate('likes', 'username bio profileImageUrl')
+      .populate('comments.user', 'username bio profileImageUrl');
 
     res.json(reels);
   } catch (error) {
-    console.error('Reels error:', error);
+    console.error('Reels error:');
     res.json([]);
   }
 });
@@ -571,13 +583,13 @@ app.get('/api/posts/user/:userId', async (req, res) => {
 
     const posts = await Post.find({ user: userId })
       .sort({ createdAt: -1 })
-      .populate('user', 'username email bio profileImageUrl')
-      .populate('likes', 'username email bio profileImageUrl')
-      .populate('comments.user', 'username email bio profileImageUrl');
+      .populate('user', 'username bio profileImageUrl')
+      .populate('likes', 'username bio profileImageUrl')
+      .populate('comments.user', 'username bio profileImageUrl');
 
     res.json(posts);
   } catch (error) {
-    console.error('User posts error:', error);
+    console.error('User posts error:');
     res.json([]);
   }
 });
@@ -586,7 +598,7 @@ app.get('/api/posts/user/:userId', async (req, res) => {
 app.post('/api/posts/:postId/like', async (req, res) => {
   try {
     const { postId } = req.params;
-    const { userId } = req.body;
+    const userId = req.actor;
 
     if (!isValidObjectId(postId) || !isValidObjectId(userId)) {
       return res.status(400).json({
@@ -624,7 +636,7 @@ app.post('/api/posts/:postId/like', async (req, res) => {
       post: populatedPost,
     });
   } catch (error) {
-    console.error('Like error:', error);
+    console.error('Like error:');
     res.status(500).json({
       success: false,
       error: 'Like action failed.',
@@ -636,7 +648,8 @@ app.post('/api/posts/:postId/like', async (req, res) => {
 app.post('/api/posts/:postId/comment', async (req, res) => {
   try {
     const { postId } = req.params;
-    const { userId, text } = req.body;
+    const userId = req.actor;
+    const { text } = req.body;
 
     if (!isValidObjectId(postId) || !isValidObjectId(userId)) {
       return res.status(400).json({
@@ -676,7 +689,7 @@ app.post('/api/posts/:postId/comment', async (req, res) => {
       post: populatedPost,
     });
   } catch (error) {
-    console.error('Comment error:', error);
+    console.error('Comment error:');
     res.status(500).json({
       success: false,
       error: 'Could not add comment.',
@@ -705,7 +718,7 @@ app.get('/api/posts/:postId', async (req, res) => {
 
     res.json(post);
   } catch (error) {
-    console.error('Get post error:', error);
+    console.error('Get post error:');
     res.status(500).json({
       error: 'Could not fetch post.',
     });
@@ -719,7 +732,8 @@ app.get('/api/posts/:postId', async (req, res) => {
 // UPLOAD STORY IMAGE OR VIDEO
 app.post('/api/stories/upload', upload.single('storyMedia'), async (req, res) => {
   try {
-    const { userId, mediaType } = req.body;
+    const userId = req.actor;
+    const { mediaType } = req.body;
 
     if (!isValidObjectId(userId)) {
       return res.status(400).json({
@@ -769,19 +783,19 @@ app.post('/api/stories/upload', upload.single('storyMedia'), async (req, res) =>
 
     res.status(201).json({
       success: true,
-      story: populatedStory,
+      story: populatedStory?.toObject({ transform: (_, value) => { delete value.viewers; return value; } }),
     });
   } catch (error) {
-    console.error('Upload story error:', error);
+    console.error('Upload story error:');
     res.status(500).json({
       success: false,
-      error: error.message || 'Story upload failed.',
+      error: 'Story upload failed.',
     });
   }
 });
 
 // GET STORIES FEED OF CURRENT USER + FOLLOWING USERS
-app.get('/api/stories/feed/:userId', async (req, res) => {
+app.get('/api/stories/feed/:userId', privatePath, async (req, res) => {
   try {
     const { userId } = req.params;
 
@@ -809,14 +823,15 @@ app.get('/api/stories/feed/:userId', async (req, res) => {
       expiresAt: { $gt: new Date() },
     })
       .sort({ createdAt: 1 })
-      .populate('user', 'username email bio profileImageUrl')
-      .populate('viewers.user', 'username email bio profileImageUrl');
+      .populate('user', 'username bio profileImageUrl')
+      .populate('viewers.user', 'username bio profileImageUrl');
 
     const groupedStoriesMap = new Map();
 
     stories.forEach((story) => {
       const storyObj = story.toObject();
       const ownerId = storyObj.user._id.toString();
+      if (ownerId !== req.actor) delete storyObj.viewers;
 
       if (!groupedStoriesMap.has(ownerId)) {
         groupedStoriesMap.set(ownerId, {
@@ -830,7 +845,7 @@ app.get('/api/stories/feed/:userId', async (req, res) => {
 
     res.json(Array.from(groupedStoriesMap.values()));
   } catch (error) {
-    console.error('Story feed error:', error);
+    console.error('Story feed error:');
     res.json([]);
   }
 });
@@ -851,12 +866,16 @@ app.get('/api/stories/user/:userId', async (req, res) => {
       expiresAt: { $gt: new Date() },
     })
       .sort({ createdAt: 1 })
-      .populate('user', 'username email bio profileImageUrl')
-      .populate('viewers.user', 'username email bio profileImageUrl');
+      .populate('user', 'username bio profileImageUrl')
+      .populate('viewers.user', 'username bio profileImageUrl');
 
-    res.json(stories);
+    res.json(stories.map(story => {
+      const item = story.toObject();
+      if (String(item.user?._id) !== req.actor) delete item.viewers;
+      return item;
+    }));
   } catch (error) {
-    console.error('User stories error:', error);
+    console.error('User stories error:');
     res.json([]);
   }
 });
@@ -865,7 +884,7 @@ app.get('/api/stories/user/:userId', async (req, res) => {
 app.post('/api/stories/:storyId/view', async (req, res) => {
   try {
     const { storyId } = req.params;
-    const { userId } = req.body;
+    const userId = req.actor;
 
     if (!isValidObjectId(storyId) || !isValidObjectId(userId)) {
       return res.status(400).json({
@@ -900,10 +919,10 @@ app.post('/api/stories/:storyId/view', async (req, res) => {
 
     res.json({
       success: true,
-      story: populatedStory,
+      story: populatedStory?.toObject({ transform: (_, value) => { delete value.viewers; return value; } }),
     });
   } catch (error) {
-    console.error('Story view error:', error);
+    console.error('Story view error:');
     res.status(500).json({
       success: false,
       error: 'Could not mark story as viewed.',
@@ -932,12 +951,15 @@ app.get('/api/stories/:storyId/viewers', async (req, res) => {
       });
     }
 
+    if (String(story.user?._id) !== req.actor) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
     res.json({
       success: true,
       viewers: story.viewers,
     });
   } catch (error) {
-    console.error('Story viewers error:', error);
+    console.error('Story viewers error:');
     res.status(500).json({
       success: false,
       error: 'Could not fetch story viewers.',
@@ -949,7 +971,7 @@ app.get('/api/stories/:storyId/viewers', async (req, res) => {
 app.delete('/api/stories/:storyId', async (req, res) => {
   try {
     const { storyId } = req.params;
-    const { userId } = req.body;
+    const userId = req.actor;
 
     if (!isValidObjectId(storyId) || !isValidObjectId(userId)) {
       return res.status(400).json({
@@ -981,7 +1003,7 @@ app.delete('/api/stories/:storyId', async (req, res) => {
       message: 'Story deleted successfully.',
     });
   } catch (error) {
-    console.error('Delete story error:', error);
+    console.error('Delete story error:');
     res.status(500).json({
       success: false,
       error: 'Could not delete story.',
@@ -996,7 +1018,8 @@ app.delete('/api/stories/:storyId', async (req, res) => {
 // START OR OPEN CHAT
 app.post('/api/chats/start', async (req, res) => {
   try {
-    const { currentUserId, targetUserId } = req.body;
+    const currentUserId = req.actor;
+    const { targetUserId } = req.body;
 
     if (!isValidObjectId(currentUserId) || !isValidObjectId(targetUserId)) {
       return res.status(400).json({
@@ -1029,7 +1052,7 @@ app.post('/api/chats/start', async (req, res) => {
       chat: formatChat(chat, currentUserId),
     });
   } catch (error) {
-    console.error('Start chat error:', error);
+    console.error('Start chat error:');
     res.status(500).json({
       success: false,
       error: 'Could not start chat.',
@@ -1038,7 +1061,7 @@ app.post('/api/chats/start', async (req, res) => {
 });
 
 // GET ALL CHATS OF A USER
-app.get('/api/chats/:currentUserId', async (req, res) => {
+app.get('/api/chats/:currentUserId', privatePath, async (req, res) => {
   try {
     const { currentUserId } = req.params;
 
@@ -1052,13 +1075,13 @@ app.get('/api/chats/:currentUserId', async (req, res) => {
       participants: currentUserId,
     })
       .sort({ lastMessageAt: -1, updatedAt: -1 })
-      .populate('participants', 'username email bio profileImageUrl followers following');
+      .populate('participants', 'username bio profileImageUrl followers following');
 
     const formattedChats = chats.map((chat) => formatChat(chat, currentUserId));
 
     res.json(formattedChats);
   } catch (error) {
-    console.error('Get chats error:', error);
+    console.error('Get chats error:');
     res.status(500).json({
       error: 'Could not fetch chats.',
     });
@@ -1075,33 +1098,36 @@ app.get('/api/messages/:chatId', async (req, res) => {
       });
     }
 
+    if (!await Chat.exists({ _id: chatId, participants: req.actor })) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
     const messages = await Message.find({
       chat: chatId,
     })
       .sort({ createdAt: 1 })
-      .populate('sender', 'username email profileImageUrl')
-      .populate('receiver', 'username email profileImageUrl')
+      .populate('sender', 'username profileImageUrl')
+      .populate('receiver', 'username profileImageUrl')
       .populate({
         path: 'sharedPost',
         populate: [
           {
             path: 'user',
-            select: 'username email bio profileImageUrl',
+            select: 'username bio profileImageUrl',
           },
           {
             path: 'likes',
-            select: 'username email bio profileImageUrl',
+            select: 'username bio profileImageUrl',
           },
           {
             path: 'comments.user',
-            select: 'username email bio profileImageUrl',
+            select: 'username bio profileImageUrl',
           },
         ],
       });
 
     res.json(messages);
   } catch (error) {
-    console.error('Get messages error:', error);
+    console.error('Get messages error:');
     res.status(500).json({
       error: 'Could not fetch messages.',
     });
@@ -1111,7 +1137,8 @@ app.get('/api/messages/:chatId', async (req, res) => {
 // SEND TEXT MESSAGE
 app.post('/api/messages/send', async (req, res) => {
   try {
-    const { chatId, senderId, text } = req.body;
+    const senderId = req.actor;
+    const { chatId, text } = req.body;
 
     if (!isValidObjectId(chatId) || !isValidObjectId(senderId)) {
       return res.status(400).json({
@@ -1120,7 +1147,7 @@ app.post('/api/messages/send', async (req, res) => {
       });
     }
 
-    if (!text || text.trim().isEmpty) {
+    if (typeof text !== 'string' || !text.trim()) {
       return res.status(400).json({
         success: false,
         error: 'Message cannot be empty.',
@@ -1172,7 +1199,7 @@ app.post('/api/messages/send', async (req, res) => {
       message: populatedMessage,
     });
   } catch (error) {
-    console.error('Send message error:', error);
+    console.error('Send message error:');
     res.status(500).json({
       success: false,
       error: 'Could not send message.',
@@ -1183,7 +1210,8 @@ app.post('/api/messages/send', async (req, res) => {
 // SEND POST TO A FRIEND CHAT
 app.post('/api/messages/send-post', async (req, res) => {
   try {
-    const { senderId, receiverId, postId } = req.body;
+    const senderId = req.actor;
+    const { receiverId, postId } = req.body;
 
     if (
       !isValidObjectId(senderId) ||
@@ -1232,7 +1260,7 @@ app.post('/api/messages/send-post', async (req, res) => {
 
     const freshChat = await Chat.findById(chat._id).populate(
       'participants',
-      'username email bio profileImageUrl followers following'
+      'username bio profileImageUrl followers following'
     );
 
     const populatedMessage = await getPopulatedMessage(message._id);
@@ -1243,7 +1271,7 @@ app.post('/api/messages/send-post', async (req, res) => {
       message: populatedMessage,
     });
   } catch (error) {
-    console.error('Send post error:', error);
+    console.error('Send post error:');
     res.status(500).json({
       success: false,
       error: 'Could not send post.',
@@ -1255,20 +1283,24 @@ app.use((error, req, res, next) => {
   if (error instanceof multer.MulterError) {
     return res.status(400).json({
       success: false,
-      error: error.message,
+      error: 'Invalid upload.',
     });
   }
 
   if (error) {
     return res.status(400).json({
       success: false,
-      error: error.message || 'Upload error.',
+      error: 'Upload error.',
     });
   }
 
   next();
 });
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 Server running on port ${PORT}`);
-});
+if (require.main === module) {
+  if (!process.env.MONGO_URI) throw new Error('Set MONGO_URI before starting.');
+  mongoose.connect(process.env.MONGO_URI)
+    .then(() => app.listen(PORT, '0.0.0.0'))
+    .catch(() => { console.error('Database connection failed.'); process.exitCode = 1; });
+}
+module.exports = app;
