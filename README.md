@@ -6,7 +6,7 @@ Built with Node.js, Express, MongoDB Atlas, Mongoose, and Cloudinary. This is a 
 
 [Flutter client](https://github.com/MubasharZafarBhatti/instagram-clone-app)
 
-Run `npm ci` and `npm test` with Node.js 22 or newer. Tests use loopback and mocked database calls.
+Run `npm ci` and `npm test` with Node.js 22 or newer. The default suite uses loopback and simulated database calls. For integration tests, start a disposable MongoDB on 127.0.0.1 and set TEST_MONGO_PORT to its port before running npm test. The test creates and removes a random test database and simulates Cloudinary uploads. Never point it at a production database.
 
 ## Tech stack
 

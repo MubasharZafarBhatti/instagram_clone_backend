@@ -29,7 +29,7 @@ app.disable('x-powered-by');
 app.use(express.json({ limit: '64kb' }));
 app.use((req, res, next) => {
   res.set('Cache-Control', 'no-store');
-  if (req.body && Object.values(req.body).some(value => typeof value !== 'string')) {
+  if (req.body && (Array.isArray(req.body) || Object.values(req.body).some(value => typeof value !== 'string'))) {
     return res.status(400).json({ error: 'Expected text fields.' });
   }
   next();
@@ -200,10 +200,13 @@ app.post('/api/users/register', async (req, res) => {
   try {
     const { username, email, password } = req.body;
 
-    if (!username || !email || !password) {
+    if (!username?.trim() || !email?.trim() || !password) {
       return res.status(400).json({ error: 'All fields are required.' });
     }
 
+    if (Buffer.byteLength(password) > 72) {
+      return res.status(400).json({ error: 'Password exceeds 72 bytes.' });
+    }
     const userExists = await User.findOne({
       $or: [{ email: email.toLowerCase() }, { username }],
     });
@@ -370,7 +373,7 @@ app.put('/api/users/update-profile', upload.single('profileImage'), async (req, 
     }
 
     const updatedUser = await User.findByIdAndUpdate(userId, updateData, {
-      new: true,
+      returnDocument: 'after',
       runValidators: true,
     })
       .select('-password -email')
